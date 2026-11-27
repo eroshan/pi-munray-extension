@@ -30,6 +30,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { Config, formatCode, IndentType, OutputVerification } from "@johnnymorganz/stylua";
 import { Type } from "typebox";
 
 type JsonRpcId = number | string;
@@ -89,6 +90,20 @@ function formatUnknown(value: unknown): string {
 		// Fall back for non-JSON values; parsed MCP payloads normally never reach this path.
 	}
 	return String(value);
+}
+
+// Format a display copy only; the original code stays in the tool arguments.
+function formatLuaPreview(code: string): string {
+	try {
+		const config = Config.new();
+		config.indent_type = IndentType.Spaces;
+		config.indent_width = 2;
+		config.column_width = 80;
+		return formatCode(code, config, undefined, OutputVerification.Full).replace(/\n$/, "");
+	} catch {
+		// Malformed Lua and truncated server previews can still be shown as-is.
+		return code;
+	}
 }
 
 function toErrorMessage(e: unknown): string {
@@ -607,7 +622,8 @@ class McpStdioClient {
 		// Custom dialog with formatted message + highlighted Extension code preview.
 		const mdTheme = getMarkdownTheme();
 		const parsedMsg = this.parseElicitationMessage(message);
-		const codeForPanels = pendingCode ?? parsedMsg.code;
+		const source = pendingCode ?? parsedMsg.code;
+		const codeForPanels = source === null ? null : formatLuaPreview(source);
 
 		// Emit a Pi inter-extension event so other extensions (e.g. a terminal notifier)
 		// can react to approval prompts.
@@ -830,6 +846,7 @@ type McpToolArgs = {
 };
 
 type ToolRenderState = {
+	luaPreview?: { source: string; formatted: string };
 	startedAt?: number;
 	endedAt?: number;
 	interval?: NodeJS.Timeout;
@@ -838,6 +855,7 @@ type ToolRenderState = {
 type ToolRenderContext = {
 	state: ToolRenderState;
 	invalidate: () => void;
+	argsComplete: boolean;
 	executionStarted: boolean;
 	isPartial: boolean;
 	isError: boolean;
@@ -907,10 +925,7 @@ export default function (pi: ExtensionAPI) {
 				parameters: (tool.inputSchema ?? toolSchema) as typeof toolSchema,
 				execute: async (_id, params, _signal, _onUpdate, execCtx) =>
 					callMcpTool(tool.name, params as McpToolArgs, execCtx, isMutating),
-				renderCall: (args, theme, context) =>
-					isMutating
-						? renderToolCallFull(tool.name, args, theme, context)
-						: renderToolCallReadOnly(tool.name, args, theme, context),
+				renderCall: (args, theme, context) => renderToolCall(tool.name, args, theme, context, isMutating),
 				renderResult: (result, _options, theme) => renderToolResult(result, theme),
 			});
 		}
@@ -1131,66 +1146,27 @@ export default function (pi: ExtensionAPI) {
 		return header;
 	};
 
-	const renderToolCallFull = (
+	const renderToolCall = (
 		toolName: string,
 		args: unknown,
 		theme: Theme,
 		context: ToolRenderContext,
+		isMutating: boolean,
 	) => {
 		const state = context.state;
 		syncToolCallTiming(state, context);
 
 		const header = getToolCallHeader(toolName, args, theme);
 		const argRec = isRecord(args) ? args : {};
-		const code = typeof argRec["code"] === "string" ? argRec["code"] : "";
-		const border = (s: string) => theme.fg("mdCodeBlockBorder", s);
-
-		return {
-			invalidate() {},
-			render(width: number): string[] {
-				const lines: string[] = [header];
-
-				if (!code.trim()) {
-					lines.push(theme.fg("dim", "(no code)"));
-				} else {
-					const inner = Math.max(1, width - 2);
-					const top = border("┌" + "─".repeat(inner) + "┐");
-					const bottom = border("└" + "─".repeat(inner) + "┘");
-
-					const highlighted = highlightCode(code, "lua");
-					const rawLines = Array.isArray(highlighted)
-						? highlighted
-						: String(highlighted ?? "").split("\n");
-
-					lines.push(top);
-					for (const l of rawLines) {
-						const truncated = truncateToWidth(l, inner, "");
-						const pad = Math.max(0, inner - visibleWidth(truncated));
-						lines.push(border("│") + truncated + " ".repeat(pad) + border("│"));
-					}
-					lines.push(bottom);
-				}
-
-				const timing = getToolCallTimingLine(theme, state, context);
-				if (timing) lines.push(timing);
-
-				return lines;
-			},
-		};
-	};
-
-	const renderToolCallReadOnly = (
-		toolName: string,
-		args: unknown,
-		theme: Theme,
-		context: ToolRenderContext,
-	) => {
-		const state = context.state;
-		syncToolCallTiming(state, context);
-
-		const header = getToolCallHeader(toolName, args, theme);
-		const argRec = isRecord(args) ? args : {};
-		const code = typeof argRec["code"] === "string" ? argRec["code"] : "";
+		const source = typeof argRec["code"] === "string" ? argRec["code"] : "";
+		let code = source;
+		// While arguments are streaming, show the raw text without trying to parse each update.
+		if (source.trim() && (context.argsComplete || context.executionStarted || !context.isPartial)) {
+			if (state.luaPreview?.source !== source) {
+				state.luaPreview = { source, formatted: formatLuaPreview(source) };
+			}
+			code = state.luaPreview.formatted;
+		}
 		const border = (s: string) => theme.fg("mdCodeBlockBorder", s);
 		const maxPreviewLines = 18;
 
@@ -1212,8 +1188,8 @@ export default function (pi: ExtensionAPI) {
 						? highlighted
 						: String(highlighted ?? "").split("\n");
 
-					const previewWasTruncated = rawLines.length > maxPreviewLines;
-					const viewLines = expanded ? rawLines : rawLines.slice(0, maxPreviewLines);
+					const canTruncate = !isMutating && rawLines.length > maxPreviewLines;
+					const viewLines = canTruncate && !expanded ? rawLines.slice(0, maxPreviewLines) : rawLines;
 
 					lines.push(top);
 					for (const l of viewLines) {
@@ -1223,7 +1199,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					lines.push(bottom);
 
-					if (previewWasTruncated) {
+					if (canTruncate) {
 						lines.push(
 							theme.fg(
 								"dim",

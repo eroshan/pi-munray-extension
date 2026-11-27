@@ -16,6 +16,8 @@ This extension can be installed at any location under `~/.pi/agent/extensions/`.
 For example:
 - `~/.pi/agent/extensions/pi-munray-extension/index.ts` (extension name: `pi-munray-extension`)
 
+If you cloned or copied the extension manually, run `npm install` in its directory. Pi installs dependencies automatically for managed Git and npm packages.
+
 Runtime configuration is stored at `~/.pi/agent/pi-munray-extension.conf`, outside the extension directory. On first use, the extension creates it from the repository's `pi-munray-extension.conf.template` without replacing an existing file.
 
 ## Config
@@ -79,4 +81,4 @@ export default function (pi) {
 - This extension spawns the configured MCP command as a child process and keeps it running for the lifetime of the Pi session.
 - Tool names are read from the MCP server with `tools/list`; they are not hardcoded in the extension.
 - Mutating tool calls may trigger an approval dialog via MCP `elicitation/create` (custom overlay with code preview).
-- Tool calls render code previews in the Pi TUI.
+- Lua in tool-call and approval previews is formatted with StyLua. If formatting fails, the preview shows the original text. The model context and MCP requests always use the original code.
